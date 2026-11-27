@@ -77,19 +77,33 @@ pub fn gelen_izinli() -> Result<Lisans, String> {
     sonuc
 }
 
+/// Servisteki cihaz kimliğini IPC ile async olarak sorar (Flutter'daki mainGetMyId ile aynı kaynak).
+/// Not: crate::ipc::get_config / get_id #[tokio::main] ile senkrondur; async bağlamda
+/// çağrılırsa iç içe çalışma ortamı hatası verir, bu yüzden IPC doğrudan kullanılır.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn servis_kimligi() -> Option<String> {
+    use crate::ipc::Data;
+    let mut c = crate::ipc::connect(1000, "").await.ok()?;
+    c.send(&Data::Config(("id".to_owned(), None))).await.ok()?;
+    match c.next_timeout(1000).await {
+        Ok(Some(Data::Config((ad, Some(v))))) if ad == "id" && !v.is_empty() => Some(v),
+        _ => None,
+    }
+}
+
 /// Bu cihazdan başka bir cihaza bağlanılabilir mi? (bağlanan taraf)
 pub async fn giden_izinli_async() -> Result<Lisans, String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let (jeton, id) = {
+    let (jeton, id): (String, String) = {
         let jeton = crate::ipc::get_option_async(SECENEK).await;
-        let id = match crate::ipc::get_config("id").await {
-            Ok(Some(v)) if !v.is_empty() => v,
-            _ => Config::get_id(),
+        let id = match servis_kimligi().await {
+            Some(v) => v,
+            None => Config::get_id(),
         };
         (jeton, id)
     };
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let (jeton, id) = (Config::get_option(SECENEK), Config::get_id());
+    let (jeton, id): (String, String) = (Config::get_option(SECENEK), Config::get_id());
 
     let l = coz(&jeton, &id)?;
     if l.tur != "teknisyen" {
