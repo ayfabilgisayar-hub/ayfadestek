@@ -14,6 +14,13 @@ import re
 import shutil
 import sys
 
+# Windows derleme makinesinde konsol cp1252 olabilir; Türkçe çıktı için UTF-8'e zorla
+for _akis in (sys.stdout, sys.stderr):
+    try:
+        _akis.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 AYFA = os.path.dirname(os.path.abspath(__file__))
 KOK = os.getcwd()
 A = json.load(open(os.path.join(AYFA, "ayfa.json"), encoding="utf-8"))
