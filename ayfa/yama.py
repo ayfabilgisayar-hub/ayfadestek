@@ -96,6 +96,20 @@ def main():
              "                return false;\n"
              "            }\n")
 
+    # 4b) Windows kurulumu: kopyalanan rustdesk.exe'yi "<uygulama_adi>.exe" yap.
+    # RustDesk 1.5.3'te update_me bunu rename_exe_cmd ile yapıyor ama install_me yapmıyor;
+    # uygulama adı "RustDesk" değilse kurulum "AyfaDestek.exe bulunamıyor" hatası verir.
+    win = "src/platform/windows.rs"
+    degistir(win,
+             "{copy_exe}\nreg add {subkey} /f\n",
+             "{copy_exe}\n{rename_exe}\nreg add {subkey} /f\n")
+    degistir(win,
+             "        copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,\n"
+             "        import_config = get_import_config(&exe),\n",
+             "        copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,\n"
+             "        rename_exe = rename_exe_cmd(&src_exe, &path)?,\n"
+             "        import_config = get_import_config(&exe),\n")
+
     # 5) Flutter lisans ekranı
     dart = open(os.path.join(AYFA, "kaynak/ayfa_lisans_kapisi.dart"), encoding="utf-8").read()
     dart = (dart.replace("__AYFA_LISANS_API__", A["lisans_api"].rstrip("/"))
