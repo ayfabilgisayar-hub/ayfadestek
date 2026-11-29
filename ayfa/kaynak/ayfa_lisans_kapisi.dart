@@ -7,6 +7,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -19,6 +20,7 @@ const String kAyfaLisansApi = '__AYFA_LISANS_API__';
 const String kAyfaDestekSitesi = '__AYFA_DESTEK_SITESI__';
 const String kAyfaFirmaBilgisi = '__AYFA_FIRMA_BILGISI__';
 const String _kSecenek = 'ayfa-lisans';
+const String _kSifreIsareti = 'ayfa-sabit-sifre-ayarli';
 const Color _kAna = Color(0xFF0B5FFF);
 
 class AyfaLisansBilgisi {
@@ -122,18 +124,72 @@ class _AyfaLisansKapisiState extends State<AyfaLisansKapisi> {
     setState(() => _durum = d);
   }
 
-  Future<Map<String, dynamic>?> _istek(String yol, Map<String, dynamic> govde) async {
-    final yanit = await http
-        .post(Uri.parse('$kAyfaLisansApi/$yol'),
-            headers: {'Content-Type': 'application/json'}, body: jsonEncode(govde))
-        .timeout(const Duration(seconds: 20));
+  Map<String, dynamic> _yanitCoz(int kod, String govde) {
     try {
-      final m = jsonDecode(utf8.decode(yanit.bodyBytes)) as Map<String, dynamic>;
-      m['_kod'] = yanit.statusCode;
+      final m = jsonDecode(govde) as Map<String, dynamic>;
+      m['_kod'] = kod;
       return m;
     } catch (_) {
-      return {'ok': false, 'mesaj': 'Lisans sunucusundan beklenmeyen yanıt (${yanit.statusCode}).'};
+      return {'ok': false, 'mesaj': 'Lisans sunucusundan beklenmeyen yanıt ($kod).'};
     }
+  }
+
+  Future<Map<String, dynamic>?> _istek(String yol, Map<String, dynamic> govde) async {
+    final adres = '$kAyfaLisansApi/$yol';
+    final govdeJson = jsonEncode(govde);
+    Object ilkHata = '';
+    try {
+      final yanit = await http
+          .post(Uri.parse(adres),
+              headers: {'Content-Type': 'application/json'}, body: govdeJson)
+          .timeout(const Duration(seconds: 15));
+      return _yanitCoz(yanit.statusCode, utf8.decode(yanit.bodyBytes));
+    } catch (e) {
+      ilkHata = e;
+    }
+    if (!Platform.isWindows) {
+      throw Exception('$ilkHata');
+    }
+    // Yedek yol (Windows): sistemin proxy, antivirüs ve sertifika ayarlarını kullanan
+    // PowerShell ile aynı isteği gönder.
+    try {
+      return await _istekPowerShell(adres, govdeJson);
+    } catch (e) {
+      throw Exception('$ilkHata | yedek: $e');
+    }
+  }
+
+  Future<Map<String, dynamic>> _istekPowerShell(String adres, String govdeJson) async {
+    final b64 = base64.encode(utf8.encode(govdeJson));
+    final betik = "\$ErrorActionPreference='Stop';"
+        "try{[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12}catch{};"
+        "\$g=[Convert]::FromBase64String('$b64');"
+        "try{\$r=Invoke-WebRequest -UseBasicParsing -Uri '$adres' -Method POST -ContentType 'application/json; charset=utf-8' -Body \$g -TimeoutSec 20;\$k=[int]\$r.StatusCode;\$c=\$r.Content}"
+        "catch [System.Net.WebException]{\$x=\$_.Exception.Response;if(\$x -eq \$null){throw};\$k=[int]\$x.StatusCode;\$c=(New-Object IO.StreamReader(\$x.GetResponseStream(),[Text.Encoding]::UTF8)).ReadToEnd()};"
+        "Write-Output ('AYFA:'+\$k+':'+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(\$c)))";
+    final birimler = betik.codeUnits;
+    final bayt = Uint8List(birimler.length * 2);
+    for (var i = 0; i < birimler.length; i++) {
+      bayt[i * 2] = birimler[i] & 0xff;
+      bayt[i * 2 + 1] = birimler[i] >> 8;
+    }
+    final sonuc = await Process.run('powershell.exe', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-WindowStyle',
+      'Hidden',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-EncodedCommand',
+      base64.encode(bayt),
+    ]).timeout(const Duration(seconds: 40));
+    final cikti = '${sonuc.stdout}';
+    final eslesme = RegExp(r'AYFA:(\d+):([A-Za-z0-9+/=]*)').firstMatch(cikti);
+    if (eslesme == null) {
+      final hata = '${sonuc.stderr}'.trim();
+      throw Exception(hata.isEmpty ? 'PowerShell yanıt vermedi' : hata.split('\n').first);
+    }
+    return _yanitCoz(int.parse(eslesme.group(1)!), utf8.decode(base64.decode(eslesme.group(2)!)));
   }
 
   /// Jetonu sunucuda yeniler. true: geçerli lisans var.
@@ -143,6 +199,7 @@ class _AyfaLisansKapisiState extends State<AyfaLisansKapisi> {
       if (m == null) return false;
       if (m['ok'] == true && m['token'] is String) {
         await _kaydet(m['token'] as String);
+        await _sifreUygula(m);
         return true;
       }
       if (m['iptal'] == true) {
@@ -159,6 +216,22 @@ class _AyfaLisansKapisiState extends State<AyfaLisansKapisi> {
       }
       return _lisans != null;
     }
+  }
+
+  /// Lisans sunucusunda bu lisansa sabit şifre tanımlıysa onu kalıcı şifre yapar;
+  /// tanım kaldırılmışsa daha önce bizim koyduğumuz şifreyi temizler.
+  Future<void> _sifreUygula(Map<String, dynamic> m) async {
+    if (!m.containsKey('sifre')) return;
+    final sifre = (m['sifre'] ?? '').toString();
+    try {
+      if (sifre.isNotEmpty) {
+        final ok = await bind.mainSetPermanentPasswordWithResult(password: sifre);
+        if (ok) await bind.mainSetLocalOption(key: _kSifreIsareti, value: 'Y');
+      } else if (bind.mainGetLocalOption(key: _kSifreIsareti) == 'Y') {
+        await bind.mainSetPermanentPasswordWithResult(password: '');
+        await bind.mainSetLocalOption(key: _kSifreIsareti, value: '');
+      }
+    } catch (_) {}
   }
 
   Future<void> _kaydet(String jeton) async {
@@ -196,13 +269,14 @@ class _AyfaLisansKapisiState extends State<AyfaLisansKapisi> {
       });
       if (m != null && m['ok'] == true && m['token'] is String) {
         await _kaydet(m['token'] as String);
+        await _sifreUygula(m);
       } else {
         setState(() => _hata = (m?['mesaj'] ?? 'Etkinleştirme başarısız.').toString());
       }
-    } on TimeoutException {
-      setState(() => _hata = 'Lisans sunucusuna ulaşılamadı. İnternet bağlantınızı kontrol edin.');
-    } catch (_) {
-      setState(() => _hata = 'Lisans sunucusuna ulaşılamadı. İnternet bağlantınızı kontrol edin.');
+    } catch (e) {
+      var ayrinti = '$e'.replaceFirst('Exception: ', '');
+      if (ayrinti.length > 300) ayrinti = '${ayrinti.substring(0, 300)}…';
+      setState(() => _hata = 'Lisans sunucusuna ulaşılamadı. İnternet bağlantınızı kontrol edin.\n\nAyrıntı: $ayrinti');
     } finally {
       if (mounted) setState(() => _gonderiliyor = false);
     }
